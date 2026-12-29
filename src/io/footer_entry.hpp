@@ -2,15 +2,22 @@
 #include "io/footer_open.hpp"
 #include "io/rest/s3/endpoint.hpp"
 #include "sirius_context.hpp"
+#include "sirius_registration.hpp"
 #include <cucascade/io/io_errors.hpp>
 #include <charconv>
 #include <tuple>
+#include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
+#include <duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp>
+#include <duckdb/catalog/catalog_entry_retriever.hpp>
+#include <duckdb/catalog/entry_lookup_info.hpp>
 #include <duckdb/parser/statement/select_statement.hpp>
 #include <duckdb/parser/query_node/select_node.hpp>
 #include <duckdb/parser/tableref/table_function_ref.hpp>
 #include <duckdb/parser/expression/function_expression.hpp>
-#include <duckdb/parser/expression/constant_expression.hpp>
+#include <duckdb/parser/expression/columnref_expression.hpp>
 #include <duckdb/planner/binder.hpp>
+#include <duckdb/planner/expression_binder.hpp>
+#include <duckdb/planner/planner_extension.hpp>
 
 namespace sirius::footer_route {
 void rule::StatementBegin(duckdb::ClientContext& ctx)
@@ -64,8 +71,76 @@ inline bool supported(duckdb::SQLStatement& sql, std::string const& uri)
   return true;
 }
 
+// A macro can change the file or add another scan even when supported() matched the text.
+// Check the inner planner's search path before binding the first file.
+inline bool trusted_functions(duckdb::ClientContext& ctx, duckdb::Binder& binder,
+                              duckdb::SQLStatement& sql)
+{
+  using namespace duckdb;
+  auto& catalog = Catalog::GetSystemCatalog(ctx);
+  auto tx       = catalog.GetCatalogTransaction(ctx);
+  auto schema   = catalog.GetSchema(tx, DEFAULT_SCHEMA, OnEntryNotFound::RETURN_NULL);
+  if (!schema) return false;
+  auto lookup = [&](FunctionExpression const& fn, CatalogType kind) -> CatalogEntry* {
+    auto const& name = fn.GetQualifiedName();
+    if (name.Path().size() != 1) return nullptr;
+    // Check registration first. A general lookup on a miss can autoload an extension.
+    auto system = schema->GetEntry(tx, kind, fn.FunctionName());
+    if (!system) return nullptr;
+    auto visible = Catalog::GetEntry(binder.EntryRetriever(), EntryLookupInfo(kind, name),
+                                     OnEntryNotFound::RETURN_NULL);
+    return visible.get() == system.get() ? system.get() : nullptr;
+  };
+
+  auto& node  = static_cast<SelectNode&>(*static_cast<SelectStatement&>(sql).node);
+  auto& table = static_cast<TableFunctionRef&>(*node.from_table);
+  auto* call  = dynamic_cast<FunctionExpression*>(table.function.get());
+  if (!call) return false;
+  auto* entry = lookup(*call, CatalogType::TABLE_FUNCTION_ENTRY);
+  if (!entry || entry->type != CatalogType::TABLE_FUNCTION_ENTRY) return false;
+  auto const& overloads = entry->Cast<TableFunctionCatalogEntry>().functions.functions;
+  if (overloads.size() != 1) return false;
+  auto const& fn = *overloads.front();
+  auto expected  = GetSiriusReadParquetFunction();
+  if (fn.bind_replace || fn.bind_operator || fn.GetBindCallback() != expected.GetBindCallback() ||
+      !fn.GetSignature().IsSameOverload(expected.GetSignature())) return false;
+
+  // Without the schema, a column could bind to the whole row (struct_pack)
+  // or a SQL value function. Either implicit call can resolve to a macro.
+  auto const& alias = table.alias.empty() ? call->FunctionName() : table.alias;
+  auto plain_column = [&](ParsedExpression const& expr) {
+    auto const& col   = expr.Cast<ColumnRefExpression>();
+    auto const& names = col.ColumnNames();
+    if (names.size() == 1) {
+      if (names.front() == alias) return false;
+    } else if (names.size() != 2 || names.front() != alias) {
+      return false;
+    }
+    if (!ExpressionBinder::IsPotentialAlias(col)) return true;
+    // Leave custom resolution to DuckDB so admission never runs a callback.
+    for (auto& ext : PlannerExtension::Iterate(ctx)) {
+      if (ext.get_sql_value_function) return false;
+    }
+    return !binder.GetSQLValueFunction(names.back());
+  };
+  for (auto& expr : node.select_list) {
+    if (expr->GetExpressionClass() == ExpressionClass::STAR) continue;
+    auto* agg = dynamic_cast<FunctionExpression*>(expr.get());
+    if (!plain_column(agg ? agg->GetArguments().front().GetExpression() : *expr)) return false;
+    if (!agg) continue;
+    // DuckDB resolves aggregates and scalar macros in the same namespace.
+    auto* visible = lookup(*agg, CatalogType::SCALAR_FUNCTION_ENTRY);
+    if (!visible || visible->type != CatalogType::AGGREGATE_FUNCTION_ENTRY || !visible->internal)
+      return false;
+    auto origin = agg->FunctionName().GetIdentifierName() == "sum" ? "core_functions" : "";
+    if (visible->extension_name.GetIdentifierName() != origin) return false;
+  }
+  return true;
+}
+
 inline void admit(duckdb::ClientContext& ctx, duckdb::TableFunctionBindInput& input,
-                  duckdb::SQLStatement& stmt, std::string const& original, std::string const& inner)
+                  duckdb::SQLStatement& stmt, std::string const& original, std::string const& inner,
+                  duckdb::Binder& binder)
 {
   auto state = rule::find(ctx);
   if (!state || state->closed || state->current || !input.binder ||
@@ -84,6 +159,7 @@ inline void admit(duckdb::ClientContext& ctx, duckdb::TableFunctionBindInput& in
   auto const& cfg = runtime->get_config().get_scan_manager_config().rest;
   if (!cfg.footer_resolve_max_inflight || !cfg.footer_probe_bytes ||
       cfg.footer_resolve_stash_budget < cfg.footer_probe_bytes) return;
+  if (!trusted_functions(ctx, binder, stmt)) return;
   state->inner = inner;
   state->current = std::make_unique<statement>();
   state->current->path = state->path;

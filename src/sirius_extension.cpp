@@ -538,7 +538,8 @@ unique_ptr<FunctionData> SiriusRegistration::GPUExecutionBind(ClientContext& con
   // bind would carry pin-registry pointers a later unpin invalidates.
   Planner planner(context);
   auto statement = SiriusTableFunctionData::ParseStatement(context, result->query);
-  sirius::footer_route::admit(context, input, *statement, result->cpu_fallback_query, result->query);
+  sirius::footer_route::admit(context, input, *statement, result->cpu_fallback_query,
+                              result->query, *planner.binder);
   {
     sirius::footer_route::planning_scope route(context, result->query);
     planner.CreatePlan(std::move(statement));
