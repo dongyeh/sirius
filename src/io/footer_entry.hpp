@@ -37,14 +37,16 @@ inline bool supported(duckdb::SQLStatement& sql, std::string const& uri)
   auto* node = dynamic_cast<SelectNode*>(stmt->node.get());
   if (!node || !node->cte_map.map.empty() || node->where_clause || node->having ||
       node->qualify || node->sample || !node->groups.group_expressions.empty() ||
-      !node->groups.grouping_sets.empty()) return false;
+      !node->groups.grouping_sets.empty() ||
+      node->aggregate_handling == AggregateHandling::FORCE_AGGREGATES) return false;
   if (!node->modifiers.empty()) {
     auto* limit = dynamic_cast<LimitModifier*>(node->modifiers[0].get());
     if (node->modifiers.size() != 1 || !limit || limit->offset || !limit->limit ||
         limit->limit->ToString() != "0") return false;
   }
   auto* ref = dynamic_cast<TableFunctionRef*>(node->from_table.get());
-  if (!ref || ref->subquery || !ref->function ||
+  if (!ref || ref->subquery || !ref->function || ref->sample ||
+      ref->with_ordinality != OrdinalityType::WITHOUT_ORDINALITY ||
       ref->function->ToString() != "sirius_read_parquet(" + Value(uri).ToSQLString() + ")")
     return false;
   for (auto& expr : node->select_list) {
