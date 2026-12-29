@@ -36,6 +36,15 @@ class RowGroup;
 
 namespace sirius::op::scan {
 
+namespace detail {
+
+[[nodiscard]] constexpr std::size_t mask_word_count(std::size_t rows) noexcept
+{
+  return rows / 32 + (rows % 32 != 0);
+}
+
+}  // namespace detail
+
 /// A resolved physical interval. Empty words mean all rows in this interval are visible.
 struct native_mask_view {
   std::size_t rows;

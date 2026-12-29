@@ -90,8 +90,7 @@ void load_balancing_scan_batch_coalescer::register_coordinator_source(
       if (disk) {
         auto const* split = dynamic_cast<op::scan::duckdb_native_scan_info const*>(batch.get());
         if (!split || split->is_insert_delta || !split->visibility ||
-            split->visibility->query != query || split->visibility->op != slot->op_id ||
-            split->visibility->contract != split->contract_id())
+            !split->visibility->matches(query, slot->op_id, split->contract_id()))
           throw std::logic_error("missing or mismatched native batch visibility");
         mask = split->visibility->mask;
       }

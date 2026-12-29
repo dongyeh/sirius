@@ -127,7 +127,7 @@ scan_manager::mvcc_chunk_mask capture_native_group_mask(
     throw std::runtime_error("native visibility partition geometry changed");
   if (!needs_visibility_check(stats, rows)) return {};
 
-  auto storage = allocate_native_words(context, (rows + 31) / 32);
+  auto storage = allocate_native_words(context, detail::mask_word_count(rows));
   std::span<std::uint32_t> words{storage.words.get(), storage.remaining};
   std::fill(words.begin(), words.end(), 0u);
   mvcc_row_group_slice slice{group.get(), start, 0, rows, true};
@@ -144,7 +144,7 @@ native_batch_mask compose_native_mask(std::span<native_mask_view const> groups,
   for (auto const& g : groups) {
     if (!g.rows || g.rows > max_rows - rows) throw std::length_error("native batch rows");
     if (!g.words.empty()) {
-      if (g.words.size() != (g.rows + 31) / 32 ||
+      if (g.words.size() != detail::mask_word_count(g.rows) ||
           (g.rows % 32 && (g.words.back() >> (g.rows % 32)) != 0))
         throw std::invalid_argument("native mask length or padding");
       dirty = true;
@@ -153,7 +153,7 @@ native_batch_mask compose_native_mask(std::span<native_mask_view const> groups,
   }
   if (!dirty) return {rows, {}};
 
-  auto const count = (rows + 31) / 32;
+  auto const count = detail::mask_word_count(rows);
   if (!output.words || count > output.remaining) throw std::length_error("native mask capacity");
   auto storage = output.words;
   std::span<std::uint32_t> dst{storage.get(), count};

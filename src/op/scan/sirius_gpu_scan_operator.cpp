@@ -866,9 +866,8 @@ std::optional<split_validation> sirius_gpu_scan_operator::validate_input(
           disk && !disk->is_insert_delta) {
         auto const& stamp = disk->visibility;
         auto const& mask  = input.mvcc_keep_mask;
-        if (!stamp || stamp->query != _query_token || stamp->op != get_operator_id() ||
-            stamp->contract != _contract_id || stamp->mask.words != mask.words ||
-            stamp->mask.row_count != mask.row_count ||
+        if (!stamp || !stamp->matches(_query_token, get_operator_id(), _contract_id) ||
+            stamp->mask.words != mask.words || stamp->mask.row_count != mask.row_count ||
             mask.row_count != (mask.has_mask() ? stamp->physical_rows : 0))
           throw certificate_incomplete(_contract_id, {}, "native disk visibility mismatch");
         auto remaining = stamp->physical_rows;

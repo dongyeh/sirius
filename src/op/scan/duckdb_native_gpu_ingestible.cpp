@@ -103,8 +103,7 @@ std::size_t native_batch_mask_words(duckdb_native_ingestible_table_info const& i
     memory::saturating_mul(strings, kCudfInt32StringsThreshold - 1));
   if (memory::saturating_add(std::max(cap, group), group) == unbounded) return unbounded;
 
-  auto const rows = cap / width;
-  return rows / 32 + (rows % 32 != 0);
+  return detail::mask_word_count(cap / width);
 }
 
 // All mutable state belongs to one coalescer. The coordinator serializes its operations.
@@ -349,7 +348,7 @@ class duckdb_native_batch_coalescer : public batch_coalescer {
 void detail::native_mask_capacity::add(std::size_t rows, bool has_mask)
 {
   // Individually rounded group lengths bound every partition and ordering.
-  auto const group_words = rows / 32 + (rows % 32 != 0);
+  auto const group_words = detail::mask_word_count(rows);
   if (group_words > std::numeric_limits<std::size_t>::max() - _all_words)
     throw std::length_error("native visibility word count overflow");
   _all_words += group_words;
@@ -621,7 +620,7 @@ void duckdb_native_gpu_ingestible::bind_disk_visibility(
     ++state.pending;
     capacity.add(g.rows, g.mask->has_mask());
   }
-  if (auto const words = capacity.words()) state.output = allocate_native_words(context, words);
+  state.output = allocate_native_words(context, capacity.words());
 
   if (collection.get() != _plan.storage->GetRowGroupCollection().get() ||
       tree.get() != collection->GetRowGroups().get() || collection->GetRowGroupCount() != n)

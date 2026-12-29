@@ -179,6 +179,13 @@ class duckdb_native_scan_info : public op::scan::scan_info {
     std::uint64_t checkpoint;
     std::size_t physical_rows;
     scan_manager::mvcc_chunk_mask mask;
+
+    [[nodiscard]] bool matches(std::uint64_t expected_query,
+                               std::size_t expected_op,
+                               scan_contract_id expected_contract) const noexcept
+    {
+      return query == expected_query && op == expected_op && contract == expected_contract;
+    }
   };
   std::optional<disk_visibility> visibility;
 
