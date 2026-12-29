@@ -49,6 +49,7 @@
 #include <op/scan/table_scan/field_mapper.hpp>
 #include <op/scan/table_scan/parquet_physical_profile.hpp>
 #include <scan_manager/sirius_scan_manager.hpp>
+#include "io/footer_route.hpp"
 #include <transparent/read_view_registry.hpp>
 
 // cudf
@@ -1405,7 +1406,10 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   // consumes, and the open only needs the size. Mirrors describe_parquet.
   // The store is keyed by the normalized path, so look up what the open uses.
   auto const normalized    = sirius::io::strip_file_scheme(file_path);
-  bool const footer_cached = io_ctx->metadata_store().has_path(normalized);
+  auto const* routed       = dynamic_cast<sirius::footer_route::routed_scan const*>(_info.get());
+  auto const* bound        = routed ? routed->bound.get() : nullptr;
+  bool const reuse_file    = bound && bound->file;
+  bool const footer_cached = !reuse_file && io_ctx->metadata_store().has_path(normalized);
   std::shared_ptr<cucascade::io::datasource> sirius_ds;
   {
     if (stop.stop_requested())
@@ -1413,7 +1417,13 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
     if (_info->declared && _info->declared->observer) {
       _info->declared->observer->open_attempts.fetch_add(1, std::memory_order_relaxed);
     }
-    sirius_ds =
+    if (routed) {
+      if (!bound) throw std::runtime_error("missing footer handoff");
+      bound->check(normalized);
+      if (bound->context != io_ctx) throw std::runtime_error("invalid single-file handoff");
+      if (reuse_file) sirius_ds = bound->file->duplicate();
+    }
+    if (!sirius_ds) sirius_ds =
       sirius::io::open_datasource(io_ctx,
                                   normalized,
                                   footer_cached ? cucascade::io::open_hint::generic

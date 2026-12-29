@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "io/footer_route.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -486,6 +487,18 @@ std::unique_ptr<sirius::op::scan::parquet_ingestible_table_info> build_parquet_t
   const sirius::operator_params& op_params,
   duckdb::ClientContext& context)
 {
+  auto route = sirius::footer_route::rule::find(context);
+  if (route && route->active()) {
+    auto info = std::make_unique<sirius::footer_route::routed_scan>();
+    info->bound = route->current->bound;
+    populate_parquet_table_info(*info, scan_op, op_params, context);
+    if (!info->bound || info->resolved_file_paths.size() != 1 || op_params.distributed())
+      throw std::runtime_error("incomplete single-file plan");
+    auto const& path = info->resolved_file_paths.front();
+    info->bound->check(path);
+    info->s3_configs.emplace(path, info->bound->data);
+    return info;
+  }
   auto info = std::make_unique<sirius::op::scan::parquet_ingestible_table_info>();
   populate_parquet_table_info(*info, scan_op, op_params, context);
   return info;
@@ -2363,7 +2376,8 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_parquet_scan(
   // DuckDB may bind an explicit file list after opening only its first file. Sirius opens every
   // resolved file later, so install the matching secret snapshot for each path before the bind
   // data moves into the GPU ingestible.
-  install_parquet_s3_configs(*table_info, context, sirius_ctx.get());
+  if (!dynamic_cast<sirius::footer_route::routed_scan*>(table_info.get()))
+    install_parquet_s3_configs(*table_info, context, sirius_ctx.get());
   // The FFI refuses remote LocalFiles inputs before binding, so its registered ranges are local.
   if (auto byte_ranges = context.registered_state->Get<sirius::planner::scan_byte_ranges_state>(
         sirius::planner::scan_byte_ranges_state::kStateKey)) {

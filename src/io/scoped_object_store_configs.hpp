@@ -25,6 +25,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <stdexcept>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -32,6 +33,8 @@
 namespace sirius::io {
 
 using cucascade::io::object_store_config;
+
+bool same_object_store_config(object_store_config const&, object_store_config const&);
 
 /// Per-connection registry of immutable S3 configs resolved while binding a
 /// path. Replacing a scope publishes a new ID so already-created ioctxs remain
@@ -48,6 +51,25 @@ class scoped_object_store_configs {
   [[nodiscard]] std::optional<snapshot> resolve(std::string_view path) const;
   /// Whether a path still maps to the snapshot @p id.
   [[nodiscard]] bool contains(std::uint64_t id) const;
+
+  // A named cache binding has no path mapping and never competes with S3 secrets.
+  snapshot register_cache(object_store_config config)
+  {
+    auto value = std::make_shared<object_store_config const>(std::move(config));
+    std::lock_guard lk{_mtx};
+    snapshot result{_next_id++, std::move(value)};
+    _snapshots.emplace(result.id, stored_snapshot{result, 0, 0});
+    return result;
+  }
+
+  void release_cache(snapshot const& cache)
+  {
+    std::lock_guard lk{_mtx};
+    auto it = _snapshots.find(cache.id);
+    if (it == _snapshots.end() || it->second.scope_refs || it->second.value.config != cache.config)
+      throw std::logic_error("invalid cache registration");
+    _snapshots.erase(it);
+  }
 
  private:
   struct transparent_string_hash {

@@ -564,6 +564,14 @@ class sirius_scan_manager {
 
   using s3_config_snapshot = sirius::io::scoped_object_store_configs::snapshot;
 
+  s3_config_snapshot register_cache(cucascade::io::object_store_config config)
+  {
+    return _s3_configs.register_cache(std::move(config));
+  }
+  void release_cache(s3_config_snapshot const& cache);
+  parquet_bind_result describe_open(std::string const& uri,
+                                     std::shared_ptr<cucascade::io::datasource> datasource);
+
   /// Install the immutable S3 configuration resolved for @p path on the
   /// client thread while binding a query. Matching scans and LIST/glob calls
   /// reuse this snapshot; subsequent replacement affects only future lookups.

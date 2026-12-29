@@ -23,8 +23,6 @@
 
 namespace sirius::io {
 
-namespace {
-
 bool same_object_store_config(object_store_config const& lhs, object_store_config const& rhs)
 {
   return lhs.endpoint == rhs.endpoint && lhs.region == rhs.region &&
@@ -33,6 +31,8 @@ bool same_object_store_config(object_store_config const& lhs, object_store_confi
          lhs.s3_signing_mode == rhs.s3_signing_mode && lhs.ca_bundle_path == rhs.ca_bundle_path &&
          lhs.tls_verify == rhs.tls_verify;
 }
+
+namespace {
 
 std::size_t hash_object_store_config(object_store_config const& config)
 {

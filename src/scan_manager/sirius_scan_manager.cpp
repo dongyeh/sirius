@@ -102,6 +102,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include "io/footer_route.hpp"
+
 namespace sirius::scan_manager {
 
 char const* to_string(cucascade::io::io_context_type type) noexcept
@@ -1612,6 +1614,12 @@ parquet_bind_result sirius_scan_manager::describe_parquet(std::string const& uri
   std::shared_ptr<cucascade::io::datasource> datasource =
     sirius::io::open_datasource(io_ctx, cache_key, hint);
 
+  return describe_open(uri, std::move(datasource));
+}
+
+parquet_bind_result sirius_scan_manager::describe_open(
+  std::string const& uri, std::shared_ptr<cucascade::io::datasource> datasource)
+{
   // Reuse a previously parsed footer when present — a prior bind or scan of the
   // same file parks it in the ioctx metadata store, which lives for the ioctx's
   // lifetime. On a miss, fetch + Thrift-parse the footer once and park it so the
@@ -2550,6 +2558,11 @@ std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_path(
 std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_scan(
   ingestible_table_info const& info, std::string_view path, planned_s3_io_ctxs& planned)
 {
+  if (auto* route = dynamic_cast<footer_route::routed_scan const*>(&info)) {
+    if (!route->bound) throw std::runtime_error("missing footer handoff");
+    route->bound->check(path);
+    return route->bound->context;
+  }
   auto const config = info.s3_configs.find(std::string(path));
   if (config == info.s3_configs.end()) { return ioctx_for_path(path); }
   // Building the context may drop idle ones of other configurations. Declared before the
@@ -2872,6 +2885,19 @@ std::optional<sirius_scan_manager::s3_config_snapshot> sirius_scan_manager::inst
     _routed_io_ctx_last_use.erase(key);
   }
   return installed;
+}
+
+void sirius_scan_manager::release_cache(s3_config_snapshot const& cache)
+{
+  std::shared_ptr<cucascade::io::ioctx> retired;
+  std::lock_guard build{_routed_io_ctxs_build_mtx};
+  _s3_configs.release_cache(cache);
+  routed_ioctx_key const key{cucascade::io::io_context_type::restful, cache.id};
+  std::lock_guard lk{_routed_io_ctxs_mtx};
+  _failed_io_ctxs.erase(key);
+  _routed_io_ctx_last_use.erase(key);
+  auto node = _routed_io_ctxs.extract(key);
+  if (node) retired = std::move(node.mapped());
 }
 
 void sirius_scan_manager::query_scan_manager_state::drain() noexcept

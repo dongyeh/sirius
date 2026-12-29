@@ -109,6 +109,7 @@
 #include "sirius/duckdb.hpp"
 #include "sirius_config.hpp"
 #include "sirius_context.hpp"
+#include "io/footer_entry.hpp"
 #include "sirius_interface.hpp"
 #include "sirius_registration.hpp"
 #include "sirius_sql_rewrite.hpp"
@@ -310,7 +311,7 @@ unique_ptr<FunctionData> SiriusReadParquetBind(ClientContext& context,
   }
 
   auto bind_result =
-    sirius_ctx->get_scan_manager().describe_parquet(uri, planned ? &*planned : nullptr);
+    sirius::footer_route::describe(context, sirius_ctx->get_scan_manager(), uri, planned ? &*planned : nullptr);
   return_types = std::move(bind_result.return_types);
   names        = StringsToIdentifiers(bind_result.names);
   return make_uniq<SiriusReadParquetBindData>(
@@ -536,7 +537,12 @@ unique_ptr<FunctionData> SiriusRegistration::GPUExecutionBind(ClientContext& con
   // pin registry and configuration current at execute time — a plan built at
   // bind would carry pin-registry pointers a later unpin invalidates.
   Planner planner(context);
-  planner.CreatePlan(SiriusTableFunctionData::ParseStatement(context, result->query));
+  auto statement = SiriusTableFunctionData::ParseStatement(context, result->query);
+  sirius::footer_route::admit(context, input, *statement, result->cpu_fallback_query, result->query);
+  {
+    sirius::footer_route::planning_scope route(context, result->query);
+    planner.CreatePlan(std::move(statement));
+  }
   D_ASSERT(planner.plan);
   if (planner.plan) {
     result->source_policy = sirius::transparent::derive_plan_source_policy(*planner.plan, context);
@@ -614,6 +620,7 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
           window.emplace(*sirius_ctx, context, "gpu_execution");
         }
 
+        sirius::footer_route::planning_scope route(context, data.query);
         unique_ptr<LogicalOperator> query_plan;
         {
           // Suppress the optimizer hooks for this nested planning pass.
