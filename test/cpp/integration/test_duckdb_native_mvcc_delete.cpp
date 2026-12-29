@@ -32,38 +32,50 @@ TEST_CASE_METHOD(NativeDeleteFixture,
   run_ok("CHECKPOINT");
 
   // Keep both deleted rows and their neighbors around word, vector and row group boundaries.
-  std::string const erase = "DELETE FROM " + attach_alias +
-                            ".t WHERE id IN (0, 31, 32, 2047, 2048, 122879, 122880, 299999)";
-  auto check_scan = [&] {
+  auto const erase_rows = [&](duckdb::Connection& conn) {
+    auto result = conn.Query("DELETE FROM " + attach_alias +
+                             ".t WHERE id IN (0, 31, 32, 2047, 2048, 122879, 122880, 299999)");
+    REQUIRE(result);
+    if (result->HasError()) { UNSCOPED_INFO(result->GetError()); }
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->RowCount() == 1);
+    REQUIRE(result->ColumnCount() == 1);
+    REQUIRE(result->Collection().GetValue(0, 0) == duckdb::Value::BIGINT(8));
+  };
+
+  auto const check_scan = [&](duckdb::idx_t expected_rows) {
+    std::string const query =
+      "SELECT id, payload FROM t WHERE id < 35 OR id BETWEEN 2046 AND 2050 "
+      "OR id BETWEEN 122878 AND 122882 OR id >= 299997";
     auto const before = sirius::test::get_transparent_execution_stats(*con);
-    compare_gpu_vs_cpu("SELECT id, payload FROM t WHERE id < 35 OR id BETWEEN 2046 AND 2050 "
-                       "OR id BETWEEN 122878 AND 122882 OR id >= 299997");
-    auto const after = sirius::test::get_transparent_execution_stats(*con);
+    auto result       = run_on_path(query, sirius::test::execution_path::gpu);
+    auto const after  = sirius::test::get_transparent_execution_stats(*con);
+    REQUIRE_FALSE(result->HasError());
+    CHECK(after.read_view_mismatches == before.read_view_mismatches);
     CHECK(after.native_decoder_calls != before.native_decoder_calls);
+    REQUIRE(result->RowCount() == expected_rows);
+    require_matches_cpu(query, *result);
   };
 
   SECTION("a commit changes the next snapshot but leaves an active reader unchanged")
   {
     run_ok("BEGIN TRANSACTION");
-    check_scan();
+    check_scan(48);
     duckdb::Connection writer(*con->context->db);
-    auto result = writer.Query(erase);
-    REQUIRE(result);
-    if (result->HasError()) { UNSCOPED_INFO(result->GetError()); }
-    REQUIRE_FALSE(result->HasError());
-    check_scan();
+    erase_rows(writer);
+    check_scan(48);
     run_ok("COMMIT");
-    check_scan();
+    check_scan(40);
   }
 
   SECTION("the first scan after reattaching observes persisted deletes")
   {
-    run_ok(erase);
+    erase_rows(*con);
     run_ok("CHECKPOINT");
     run_ok("USE memory");
     run_ok("DETACH " + attach_alias);
     run_ok("ATTACH '" + temp_db_path + "' AS " + attach_alias);
     run_ok("USE " + attach_alias);
-    check_scan();
+    check_scan(40);
   }
 }
