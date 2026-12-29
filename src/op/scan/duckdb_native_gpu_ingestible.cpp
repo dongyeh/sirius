@@ -346,6 +346,26 @@ class duckdb_native_batch_coalescer : public batch_coalescer {
 
 }  // namespace
 
+void detail::native_mask_capacity::add(std::size_t rows, bool has_mask)
+{
+  // Individually rounded group lengths bound every partition and ordering.
+  auto const group_words = rows / 32 + (rows % 32 != 0);
+  if (group_words > std::numeric_limits<std::size_t>::max() - _all_words)
+    throw std::length_error("native visibility word count overflow");
+  _all_words += group_words;
+  if (!has_mask) return;
+
+  // Each masked batch contains a distinct masked group. Charge it for a full
+  // batch including visible neighbors, or for the group itself if oversized.
+  if (!_batch_words) _batch_words = native_batch_mask_words(_info, _batch_bytes);
+  _masked_words = memory::saturating_add(_masked_words, std::max(group_words, *_batch_words));
+}
+
+std::size_t detail::native_mask_capacity::words() const
+{
+  return std::min(_all_words, _masked_words);
+}
+
 //===----------------------------------------------------------------------===//
 // duckdb_native_gpu_ingestible — construction
 //===----------------------------------------------------------------------===//
@@ -589,9 +609,7 @@ void duckdb_native_gpu_ingestible::bind_disk_visibility(
     query, op, _info->contract_id, _checkpoint_iteration, _block_manager, {}};
   state.groups.reserve(n);
   std::vector<duckdb::shared_ptr<duckdb::RowGroup>> refs(n);
-  std::size_t capacity     = 0;
-  std::size_t masked_words = 0;
-  std::optional<std::size_t> batch_words;
+  detail::native_mask_capacity capacity{*_info, coalescer.target_batch_bytes()};
   for (std::size_t i = 0; i < n; ++i) {
     check_running();
     auto& g = state.groups.emplace_back(disk_scan_visibility::group{
@@ -601,23 +619,9 @@ void duckdb_native_gpu_ingestible::bind_disk_visibility(
     if (!g.rows) continue;
     g.mask = capture_native_group_mask(context, refs[i], snapshot, i, g.start, g.rows);
     ++state.pending;
-    // Sum of individually rounded lengths bounds every possible partition and ordering.
-    auto const words = (g.rows + 31) / 32;
-    if (words > std::numeric_limits<std::size_t>::max() - capacity)
-      throw std::length_error("native visibility word count overflow");
-    capacity += words;
-    // Each masked batch consumes at least one distinct masked group. Charge
-    // each such group for a full batch (including any visible neighbors).
-    if (g.mask->has_mask()) {
-      if (!batch_words) {
-        batch_words = native_batch_mask_words(*_info, coalescer.target_batch_bytes());
-      }
-      masked_words = memory::saturating_add(masked_words, std::max(words, *batch_words));
-    }
+    capacity.add(g.rows, g.mask->has_mask());
   }
-  if (masked_words) {
-    state.output = allocate_native_words(context, std::min(capacity, masked_words));
-  }
+  if (auto const words = capacity.words()) state.output = allocate_native_words(context, words);
 
   if (collection.get() != _plan.storage->GetRowGroupCollection().get() ||
       tree.get() != collection->GetRowGroups().get() || collection->GetRowGroupCount() != n)

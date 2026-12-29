@@ -110,6 +110,29 @@ class duckdb_native_ingestible_table_info : public op::scan::ingestible_table_in
   }
 };
 
+namespace detail {
+
+/// Output mask reservation for one scan. The projection is borrowed for the binding pass.
+class native_mask_capacity {
+ public:
+  native_mask_capacity(duckdb_native_ingestible_table_info const& info, std::size_t batch_bytes)
+    : _info(info), _batch_bytes(batch_bytes)
+  {
+  }
+
+  void add(std::size_t rows, bool has_mask);
+  [[nodiscard]] std::size_t words() const;
+
+ private:
+  duckdb_native_ingestible_table_info const& _info;
+  std::size_t _batch_bytes;
+  std::optional<std::size_t> _batch_words;
+  std::size_t _all_words    = 0;
+  std::size_t _masked_words = 0;
+};
+
+}  // namespace detail
+
 //===----------------------------------------------------------------------===//
 // duckdb_native_scan_info
 //===----------------------------------------------------------------------===//

@@ -32,6 +32,7 @@
 #include <duckdb/storage/data_table.hpp>
 #include <duckdb/transaction/duck_transaction.hpp>
 #include <op/scan/duckdb_mvcc_visibility.hpp>
+#include <op/scan/duckdb_native_gpu_ingestible.hpp>
 #include <scan_manager/duckdb_mvcc_metadata.hpp>
 #include <unistd.h>
 
@@ -253,6 +254,48 @@ TEST_CASE("native visibility masks cross word boundaries and share storage acros
   }
   second.mask.words.reset();
   REQUIRE(owner.expired());
+}
+
+TEST_CASE("native mask capacity covers only one batch for a single deleted row",
+          "[duckdb_mvcc_visibility][scan][native_mask_capacity]")
+{
+  duckdb_native_ingestible_table_info info;
+  info.projected_cols.push_back({duckdb::StorageIndex(0), false});
+  info.projected_types.push_back(sirius::logical_type::make(sirius::type_id::BIGINT));
+
+  // Two 32-row BIGINT groups fit in 512 bytes. Only row 71 is hidden.
+  std::uint32_t const keep[]      = {0xffffff7fu};
+  native_mask_view const clean    = {32, {}};
+  native_mask_view const groups[] = {clean, clean, {32, keep}, clean, clean, clean, clean, clean};
+  sirius::op::scan::detail::native_mask_capacity capacity{info, 512};
+  for (auto const& group : groups) {
+    capacity.add(group.rows, !group.words.empty());
+  }
+  auto const words = capacity.words();
+  REQUIRE(words == 2);
+
+  native_mask_arena arena{std::make_shared<std::uint32_t[]>(words), words};
+  std::size_t visible = 0;
+  for (std::size_t i = 0; i < 4; ++i) {
+    auto const batch = compose_native_mask(std::span{groups}.subspan(2 * i, 2), arena);
+    REQUIRE(batch.rows == 64);
+    REQUIRE(arena.remaining == (i == 0 ? words : 0));
+    if (i != 1) {
+      REQUIRE_FALSE(batch.mask.has_mask());
+      visible += batch.rows;
+      continue;
+    }
+    REQUIRE(batch.mask.has_mask());
+    REQUIRE(batch.mask.row_count == batch.rows);
+    auto const mask = batch.mask.view();
+    REQUIRE(mask.size() == 2);
+    REQUIRE(mask[0] == 0xffffff7fu);
+    REQUIRE(mask[1] == 0xffffffffu);
+    for (std::size_t row = 0; row < batch.rows; ++row) {
+      visible += bit_at(mask, row);
+    }
+  }
+  REQUIRE(visible == 255);
 }
 
 TEST_CASE("mvcc visibility: clean table is all-visible with zero version state",
