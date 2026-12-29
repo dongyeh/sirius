@@ -24,6 +24,7 @@
 #include <op/scan/duckdb_native_metadata.hpp>
 #include <op/scan/gpu_ingestible.hpp>
 #include <op/scan/scan_plan.hpp>
+#include <scan_manager/mvcc_chunk_mask.hpp>
 #include <sirius_config.hpp>
 
 // duckdb
@@ -38,7 +39,9 @@
 // standard library
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <span>
 #include <string>
@@ -144,6 +147,18 @@ class duckdb_native_scan_info : public op::scan::scan_info {
   bool host_backed_only = false;
   bool is_insert_delta  = false;
 
+  /// Only final query disk batches have this stamp, including clean and empty batches.
+  /// Retain the same immutable words as the input so a missing or swapped mask is detectable.
+  struct disk_visibility {
+    std::uint64_t query;
+    std::size_t op;
+    scan_contract_id contract;
+    std::uint64_t checkpoint;
+    std::size_t physical_rows;
+    scan_manager::mvcc_chunk_mask mask;
+  };
+  std::optional<disk_visibility> visibility;
+
   [[nodiscard]] std::size_t estimated_bytes() const noexcept override
   {
     std::size_t total = 0;
@@ -183,6 +198,16 @@ class duckdb_native_gpu_ingestible : public op::scan::gpu_ingestible {
   std::unique_ptr<batch_coalescer> create_batch_coalescer() const override;
 
   void ensure_metadata_prepared() override;
+
+  /// Capture on the query thread, once per disk scan, outside the reusable metadata walk.
+  void bind_disk_visibility(batch_coalescer& target,
+                            std::uint64_t query,
+                            std::size_t op,
+                            std::function<void()> const& check_running) const;
+
+  void check_disk_binding(batch_coalescer const& target,
+                          std::uint64_t query,
+                          std::size_t op) const;
 
   [[nodiscard]] bool metadata_walk_pending() const noexcept
   {
