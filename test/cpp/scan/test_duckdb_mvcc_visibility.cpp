@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -161,7 +162,7 @@ std::vector<bool> visible_rowids(duckdb::Connection& con, const std::string& tab
   return visible;
 }
 
-bool bit_at(std::vector<std::uint32_t> const& words, std::size_t i)
+bool bit_at(std::span<std::uint32_t const> words, std::size_t i)
 {
   return ((words[i / 32] >> (i % 32)) & 1u) != 0;
 }
@@ -200,6 +201,59 @@ std::vector<bool> capture_fill_and_check(duckdb::Connection& con,
 }
 
 }  // namespace
+
+TEST_CASE("native visibility masks cross word boundaries and share storage across batches",
+          "[duckdb_mvcc_visibility][scan][native_mask_compose]")
+{
+  native_mask_arena arena{std::make_shared<std::uint32_t[]>(3), 3};
+  std::weak_ptr<std::uint32_t[]> owner = arena.words;
+  auto* const base                     = arena.words.get();
+
+  // The second group keeps local rows 0, 2, 31 and 32, starting at bit 31 of the batch.
+  std::uint32_t const shifted[]   = {0x80000005u, 1u};
+  native_mask_view const groups[] = {{31, {}}, {33, shifted}};
+  auto first                      = compose_native_mask(groups, arena);
+  REQUIRE(first.rows == 64);
+  REQUIRE(first.mask.row_count == 64);
+  REQUIRE(first.mask.words.get() == base);
+  REQUIRE(first.mask.view().size() == 2);
+  REQUIRE(first.mask.view()[0] == 0xffffffffu);
+  REQUIRE(first.mask.view()[1] == 0xc0000002u);
+  REQUIRE(arena.words.get() == base + 2);
+  REQUIRE(arena.remaining == 1);
+
+  auto const clean = compose_native_mask(std::span{groups}.first(1), arena);
+  REQUIRE(clean.rows == 31);
+  REQUIRE_FALSE(clean.mask.has_mask());
+  REQUIRE(arena.words.get() == base + 2);
+  REQUIRE(arena.remaining == 1);
+
+  std::uint32_t const tail[]    = {0x00010001u};
+  native_mask_view const last[] = {{17, tail}};
+  auto second                   = compose_native_mask(last, arena);
+  REQUIRE(second.rows == 17);
+  REQUIRE(second.mask.row_count == 17);
+  REQUIRE(second.mask.words.get() == base + 2);
+  REQUIRE(second.mask.view().size() == 1);
+  REQUIRE_FALSE(arena.words);
+  REQUIRE(arena.remaining == 0);
+
+  // Recheck the first slice after carving the tail, then leave the tail as the sole owner.
+  REQUIRE_FALSE(owner.expired());
+  for (std::size_t i = 0; i < first.rows; ++i) {
+    bool const visible = i < 32 || i == 33 || i >= 62;
+    REQUIRE(bit_at(first.mask.view(), i) == visible);
+  }
+  first.mask.words.reset();
+  REQUIRE_FALSE(owner.expired());
+  // Include the 15 padding bits in the final word.
+  for (std::size_t i = 0; i < 32; ++i) {
+    bool const visible = i == 0 || i == 16;
+    REQUIRE(bit_at(second.mask.view(), i) == visible);
+  }
+  second.mask.words.reset();
+  REQUIRE(owner.expired());
+}
 
 TEST_CASE("mvcc visibility: clean table is all-visible with zero version state",
           "[duckdb_mvcc_visibility][scan]")

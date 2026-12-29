@@ -28,10 +28,12 @@
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <helper/utils.hpp>
 #include <log/logging.hpp>
+#include <memory/size_arithmetic.hpp>
 #include <op/scan/duckdb_mvcc_visibility.hpp>
 #include <op/scan/duckdb_native_decoder.hpp>
 #include <op/scan/scan_plan.hpp>
 #include <op/scan/scan_utils.hpp>
+#include <planner/gpu_admission.hpp>
 #include <sirius_context.hpp>
 
 // duckdb
@@ -59,6 +61,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -67,6 +70,42 @@
 namespace sirius::op::scan {
 
 namespace {
+
+// Bound the mask for a batch of whole row groups. A single oversized group is
+// allowed through the coalescer and is accounted for separately by the caller.
+std::size_t native_batch_mask_words(duckdb_native_ingestible_table_info const& info,
+                                    std::size_t cap)
+{
+  constexpr auto unbounded = std::numeric_limits<std::size_t>::max();
+  if (!cap) return unbounded;
+
+  // Match the walker's decoded_bytes_budget. Only the offsets are guaranteed
+  // for strings. A synthetic rowid is always INT64 regardless of its slot type.
+  std::size_t width   = 0;
+  std::size_t strings = 0;
+  for (std::size_t i = 0; i < info.projected_cols.size(); ++i) {
+    if (info.projected_cols[i].is_rowid) {
+      width = memory::saturating_add(width, sizeof(std::int64_t));
+      continue;
+    }
+    auto const& type = info.projected_types[i];
+    if (!type.is_fixed_width() && !type.is_varchar() && !type.is_array()) return unbounded;
+    auto const bytes = planner::column_bytes_per_row(type, sizeof(std::uint32_t));
+    width            = memory::saturating_add(width, bytes);
+    if (type.is_varchar()) ++strings;
+  }
+  if (!width) return unbounded;
+
+  // Use the byte cap only if both group budgeting and the coalescer's
+  // accumulated-bytes + next-group comparison cannot wrap.
+  auto const group = memory::saturating_add(
+    memory::saturating_mul(std::numeric_limits<std::int32_t>::max(), width),
+    memory::saturating_mul(strings, kCudfInt32StringsThreshold - 1));
+  if (memory::saturating_add(std::max(cap, group), group) == unbounded) return unbounded;
+
+  auto const rows = cap / width;
+  return rows / 32 + (rows % 32 != 0);
+}
 
 // All mutable state belongs to one coalescer. The coordinator serializes its operations.
 // A pruned group is never eligible, even if another group has the same physical length.
@@ -550,8 +589,9 @@ void duckdb_native_gpu_ingestible::bind_disk_visibility(
     query, op, _info->contract_id, _checkpoint_iteration, _block_manager, {}};
   state.groups.reserve(n);
   std::vector<duckdb::shared_ptr<duckdb::RowGroup>> refs(n);
-  std::size_t capacity = 0;
-  bool dirty           = false;
+  std::size_t capacity     = 0;
+  std::size_t masked_words = 0;
+  std::optional<std::size_t> batch_words;
   for (std::size_t i = 0; i < n; ++i) {
     check_running();
     auto& g = state.groups.emplace_back(disk_scan_visibility::group{
@@ -560,15 +600,24 @@ void duckdb_native_gpu_ingestible::bind_disk_visibility(
     refs[i] = borrow(i);
     if (!g.rows) continue;
     g.mask = capture_native_group_mask(context, refs[i], snapshot, i, g.start, g.rows);
-    dirty  = dirty || g.mask->has_mask();
     ++state.pending;
     // Sum of individually rounded lengths bounds every possible partition and ordering.
     auto const words = (g.rows + 31) / 32;
     if (words > std::numeric_limits<std::size_t>::max() - capacity)
       throw std::length_error("native visibility word count overflow");
     capacity += words;
+    // Each masked batch consumes at least one distinct masked group. Charge
+    // each such group for a full batch (including any visible neighbors).
+    if (g.mask->has_mask()) {
+      if (!batch_words) {
+        batch_words = native_batch_mask_words(*_info, coalescer.target_batch_bytes());
+      }
+      masked_words = memory::saturating_add(masked_words, std::max(words, *batch_words));
+    }
   }
-  if (dirty) state.output = allocate_native_words(context, capacity);
+  if (masked_words) {
+    state.output = allocate_native_words(context, std::min(capacity, masked_words));
+  }
 
   if (collection.get() != _plan.storage->GetRowGroupCollection().get() ||
       tree.get() != collection->GetRowGroups().get() || collection->GetRowGroupCount() != n)
